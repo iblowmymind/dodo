@@ -201,14 +201,13 @@ public class BootResponder implements iIDPReceiver {
 				this.lastConnId = myConnectionID;
 				try {
 					File bootfile = this.bootFiles.get(bfn);
-					BufferedInputStream bis = new BufferedInputStream(new FileInputStream(bootfile));
+					byte[] bootfileData = Files.readAllBytes(bootfile.toPath());
 					int key = (otherConnectionID << 16) | myConnectionID;
-					Request request = new Request(bis);
+					Request request = new Request(bootfileData);
 					this.requests.put(key, request);
 					this.logf("## bootSvc: created session key 0x%08X for request, providing boot file '%s'\n", key, bootfile.getName());
 					
 					// send SPP "connection opened" packet response
-					// with request to acknowledge for triggering the send mechanism 
 					SPP spp = new SPP();
 					spp.idp.asReplyTo(rcvIdp).withSource(this.localEndpoint);
 					spp.asSystemPacket()
@@ -221,25 +220,10 @@ public class BootResponder implements iIDPReceiver {
 					this.dumpSpp("## bootSvc - 1st reply SPP (connection open reply):", spp);
 					this.sender.send(spp.idp);
 					
-					try { Thread.sleep(10); } catch (InterruptedException e) { }
-					
-					// send the next reply packet *with* data, assuming the requestor now considers the connection already opened
-					SPP dataSpp = new SPP();
-					dataSpp.idp.asReplyTo(rcvIdp);
-					request.fillNextPacket(dataSpp);
-					dataSpp
-						.setDstConnectionId(otherConnectionID)
-						.setSrcConnectionId(myConnectionID)
-						.setAllocationNumber(0)
-						.setAcknowledgeNumber(0)
-						.asSendAcknowledge()
-						.setDatastreamType(SST_DATA)
-						.setSequenceNumber(0);
-					
-					this.dumpSpp("## bootSvc - reply SPP:", dataSpp);
-					this.sender.send(dataSpp.idp);
-					this.logf("## bootSvc - sent 2nd SPP reply as data packet (skipped connect handskake)\n");
-				} catch (FileNotFoundException e) {
+					Thread thr = new Thread(new SppDataSender(request, rcvIdp, otherConnectionID, myConnectionID, key));
+					thr.setDaemon(true);
+					thr.start();
+				} catch (IOException e) {
 					this.logf(
 						"## bootSvc : ERROR -> failed to access bootfile boot-file-number 0x%012X: %s\n",
 						bfn, e.getMessage());
@@ -276,50 +260,18 @@ public class BootResponder implements iIDPReceiver {
 				return; // no session => no response possible
 			}
 			
-			// check state in the packet ping-pong
 			int sst = rcvSpp.getDatastreamType() & 0xFF;
 			if (sst == SST_DATA) {
-				// ongoing transfer: prepare response packet common fields
-				SPP rplySpp = new SPP();
-				rplySpp.idp.asReplyTo(rcvIdp);
-				rplySpp
-					.setDstConnectionId(rcvSpp.getSrcConnectionId())
-					.setSrcConnectionId(rcvSpp.getDstConnectionId())
-					.setAllocationNumber(0)
-					.setAcknowledgeNumber(0)
-					.setDatastreamType((byte)SppConnection.SST_CLOSE_CONFIRM);
-				
-				// check which page to send this time
-				int nextPageNo = request.nextPageToSend();
-				this.logf("## bootSvc: next bootfile page = %d\n", nextPageNo);
-				int ackNo = rcvSpp.getAcknowledgeNumber();
-				if (ackNo == nextPageNo) {
-					// last page sent was acknowledged, so send next page
-					this.logln("## bootSvc: request.fillNextPacket(rplySpp)");
-					if (request.fillNextPacket(rplySpp)) {
-						rplySpp
-							.asSendAcknowledge()
-							.setDatastreamType(SST_DATA)
-							.setSequenceNumber(nextPageNo);
-					} else {
-						// the boot file is complete, so signal this to booting machine
-						this.logln("## bootSvc: ... reached end-of-bootfile"); 
-						rplySpp
-							.setDatastreamType((byte)SppConnection.SST_CLOSE_REQUEST)
-							.setSequenceNumber(nextPageNo /*- 1*/);
-					}
-				} else {
-					// last page sent is not acknowledged, so resend it
-					this.logln("## bootSvc: request.resendLastPacket(rplySpp)");
-					request.resendLastPacket(rplySpp);
-					rplySpp
-						.asSendAcknowledge()
-						.setDatastreamType(SST_DATA)
-						.setSequenceNumber(nextPageNo - 1);
+				// data packets in this boot protocol direction are flow-control updates;
+				// the sender thread uses them to advance or retransmit the send window
+				boolean windowUpdated = request.updateWindow(
+						rcvSpp.getAcknowledgeNumber(),
+						rcvSpp.getAllocationNumber());
+				if (windowUpdated) {
+					this.logf(
+						"## bootSvc: send window update for session 0x%08X: ackNo=%d allocNo=%d\n",
+						key, rcvSpp.getAcknowledgeNumber(), rcvSpp.getAllocationNumber());
 				}
-				
-				// finally send the packet
-				this.sendIDP(rplySpp);
 			} else if (sst == SppConnection.SST_CLOSE_REQUEST || sst == SppConnection.SST_CLOSE_CONFIRM) {
 				// this is either:
 				// -> a request from the booting machine to close: reply with close confirmation
@@ -477,58 +429,186 @@ public class BootResponder implements iIDPReceiver {
 		}
 	}
 	
-	// representation of a running SPP transfer request, providing
-	// the packet sequence
+	// representation of a running SPP transfer request
 	private static class Request {
-		private InputStream src;
-		
-		private int lastPageSent = -1;
-		private byte[] page = new byte[512];
-		
-		private Request(InputStream s) {
-			this.src = s;
+		private final byte[] bootfileData;
+		private final int dataPageCount;
+
+		private int nextSeqNo = 0;
+		private int peerAckNo = 0;
+		private int peerAllocNo = 0;
+		private int resendCycles = 0;
+		private int resendTimeoutMillis = 500;
+		private long nextResendMillis;
+		private boolean closed = false;
+
+		private Request(byte[] bootfileData) {
+			this.bootfileData = bootfileData;
+			this.dataPageCount = (bootfileData.length + 511) / 512;
+			this.nextResendMillis = System.currentTimeMillis() + this.resendTimeoutMillis;
 		}
-		
-		public int nextPageToSend() {
-			return this.lastPageSent + 1;
-		}
-		
-		// returns true if the next packet was available, i.e. if not EOF
-		public boolean fillNextPacket(SPP spp) {
-			if (this.src == null) {
-				return false;
+
+		public synchronized boolean updateWindow(int ackNo, int allocNo) {
+			boolean updated = false;
+			if (ackNo > this.peerAckNo) {
+				this.peerAckNo = ackNo;
+				updated = true;
 			}
-			int count = 0;
-			try {
-				count = this.src.read(this.page);
-				if (count <= 0) {
-					this.close();
-					return false;
-				}
-			} catch (IOException e) {
-				this.close();
-				return false;
+			if (allocNo > this.peerAllocNo) {
+				this.peerAllocNo = allocNo;
+				updated = true;
 			}
-			spp.wrBytes(0, count, this.page, 0, count);
-			spp.setPayloadLength(count);
-			this.lastPageSent++;
-			return true;
-		}
-		
-		public void resendLastPacket(SPP spp) {
-			spp.wrBytes(0, this.page.length, this.page, 0, this.page.length);
-			spp.setPayloadLength(this.page.length);
-		}
-		
-		public void close() {
-			if (this.src == null) { return; }
-			try {
-				this.src.close();
-			} catch (IOException e) {
-				// ignored
+			if (updated) {
+				this.resendCycles = 0;
+				this.nextResendMillis = System.currentTimeMillis() + this.resendTimeoutMillis;
+				this.notifyAll();
 			}
-			this.src = null;
+			return updated;
+		}
+
+		public synchronized void setResendTimeout(int resendTimeoutMillis) {
+			this.resendTimeoutMillis = resendTimeoutMillis;
+			this.nextResendMillis = System.currentTimeMillis() + resendTimeoutMillis;
+		}
+
+		public synchronized void close() {
+			this.closed = true;
+			this.notifyAll();
 		}
 	}
-	
+
+	// windowed sender for one SPP boot-file transfer. The receiver advertises
+	// the first not-yet-received sequence number as ackNo and the last sequence
+	// number it can accept as allocNo; send up to that window instead of waiting
+	// for each individual packet acknowledgment.
+	private class SppDataSender implements Runnable {
+		private static final int WINDOW_LENGTH = 8;
+		private static final int PAGE_SIZE = 512;
+
+		private final Request request;
+		private final IDP requestIdp;
+		private final int dstConnectionId;
+		private final int srcConnectionId;
+		private final int sessionKey;
+		private final int sendInterval;
+		private final int resendDelay;
+		private final int resendTimeout;
+		private final int resendPacketCount;
+		private final int maxResendCycles;
+
+		private long nextSendTimestamp = System.currentTimeMillis();
+
+		private SppDataSender(Request request, IDP requestIdp, int dstConnectionId, int srcConnectionId, int sessionKey) {
+			this.request = request;
+			this.requestIdp = requestIdp;
+			this.dstConnectionId = dstConnectionId;
+			this.srcConnectionId = srcConnectionId;
+			this.sessionKey = sessionKey;
+			long machineId = requestIdp.getSrcHost();
+			this.sendInterval = MachineIds.getCfgInt(machineId, MachineIds.CFG_BOOTSVC_SPPDATA_SEND_INTERVAL, 20);
+			this.resendDelay = MachineIds.getCfgInt(machineId, MachineIds.CFG_SPP_RESEND_DELAY, 20);
+			this.resendTimeout = MachineIds.getCfgInt(machineId, MachineIds.CFG_SPP_HANDSHAKE_RESEND_COUNTDOWN, 50) * 10;
+			this.resendPacketCount = MachineIds.getCfgInt(machineId, MachineIds.CFG_SPP_RESEND_PACKET_COUNT, 2);
+			this.maxResendCycles = MachineIds.getCfgInt(machineId, MachineIds.CFG_SPP_HANDSHAKE_MAX_RESENDS, 5);
+			this.nextSendTimestamp = System.currentTimeMillis() + this.sendInterval;
+			request.setResendTimeout(this.resendTimeout + this.resendDelay);
+		}
+
+		@Override
+		public void run() {
+			try {
+				while (true) {
+					boolean terminate = false;
+					synchronized (this.request) {
+						if (this.request.closed) {
+							return;
+						}
+
+						while (!this.request.closed
+								&& this.request.nextSeqNo <= this.request.peerAllocNo
+								&& this.request.nextSeqNo <= this.request.dataPageCount
+								&& this.request.nextSeqNo - this.request.peerAckNo < WINDOW_LENGTH) {
+							this.sendPacket(this.request.nextSeqNo, false);
+							this.request.nextSeqNo++;
+						}
+
+						if (this.request.peerAckNo > this.request.dataPageCount) {
+							return; // the close packet was acknowledged
+						}
+
+						long now = System.currentTimeMillis();
+						int unackedCount = this.request.nextSeqNo - this.request.peerAckNo;
+						if (unackedCount > 0 && now >= this.request.nextResendMillis) {
+							if (this.request.resendCycles >= this.maxResendCycles) {
+								BootResponder.this.logf(
+									"## bootSvc: closing session 0x%08X after %d resend cycles without acknowledgment\n",
+									this.sessionKey, this.request.resendCycles);
+								this.request.close();
+								BootResponder.this.requests.remove(this.sessionKey);
+								return;
+							}
+
+							int resent = 0;
+							for (int seqNo = this.request.peerAckNo;
+									seqNo < this.request.nextSeqNo && resent < this.resendPacketCount;
+									seqNo++) {
+								this.sendPacket(seqNo, true);
+								resent++;
+							}
+							this.request.resendCycles++;
+							this.request.nextResendMillis = System.currentTimeMillis() + this.resendTimeout + this.resendDelay;
+						}
+
+						terminate = this.request.closed;
+					}
+					if (terminate) {
+						return;
+					}
+					Thread.sleep(Math.min(this.sendInterval, 10));
+				}
+			} catch (InterruptedException e) {
+				this.request.close();
+			}
+		}
+
+		private void sendPacket(int seqNo, boolean resend) throws InterruptedException {
+			SPP spp = new SPP();
+			spp.idp.asReplyTo(this.requestIdp);
+
+			boolean closePacket = seqNo == this.request.dataPageCount;
+			if (!closePacket) {
+				int offset = seqNo * PAGE_SIZE;
+				int length = Math.min(PAGE_SIZE, this.request.bootfileData.length - offset);
+				spp.wrBytes(0, length, this.request.bootfileData, offset, length);
+				spp.setPayloadLength(length);
+			} else {
+				spp.setPayloadLength(0);
+			}
+
+			spp.setDstConnectionId(this.dstConnectionId)
+				.setSrcConnectionId(this.srcConnectionId)
+				.setAllocationNumber(0)
+				.setAcknowledgeNumber(0)
+				.setDatastreamType(closePacket ? (byte)SppConnection.SST_CLOSE_REQUEST : SST_DATA)
+				.setSequenceNumber(seqNo);
+			if (!closePacket) {
+				spp.asSendAcknowledge();
+			}
+
+			this.transmitPacket(spp, resend);
+		}
+
+		private void transmitPacket(SPP spp, boolean resend) throws InterruptedException {
+			long now = System.currentTimeMillis();
+			if (now < this.nextSendTimestamp) {
+				Thread.sleep(this.nextSendTimestamp - now);
+				now = System.currentTimeMillis();
+			}
+			BootResponder.this.dumpSpp(
+				resend ? "## bootSvc - resend SPP:" : "## bootSvc - reply SPP:", spp);
+			BootResponder.this.sender.send(spp.idp);
+			this.nextSendTimestamp = now + this.sendInterval;
+		}
+	}
+
 }
